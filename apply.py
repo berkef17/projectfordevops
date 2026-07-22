@@ -7,16 +7,15 @@ UYELER (members) KOPYALANMAZ.
 
 Akis:
   1. discovery.json okunur (kaynak veri)
-  2. Hedef proje bulunur; gruplari + repolari okunur
+  2. Hedef proje bulunur; gruplari + repolari okunur (repo icin URL PATH kullanilir)
   3. GRUP ESLESTIRME (isme gore):
      - Default gruplar hedefte zaten var -> map edilir
      - Custom gruplar yoksa -> member'siz OLUSTURULUR
      - '<kaynakproje> Team' grubu ATLANIR (her projenin kendi Team'i olur)
   4. SID cozumleme: her grubun GRAPH descriptor'i (vssgp...) ->
      legacy identity descriptor (Microsoft.TeamFoundation.Identity;S-1-9-...)
-     Identities API: ?descriptors=<vssgp...>
+     Identities API: ?subjectDescriptors=<vssgp...>   (DOGRU parametre)
   5. SID MAP: kaynak legacy SID -> hedef legacy SID
-     (kaynak grup adi -> hedef grup adi -> hedef descriptor -> hedef SID)
   6. TOKEN yeniden yazma: kaynak projectId/repoId -> hedef projectId/repoId
   7. ACE yazma: setAccessControlEntries (allow/deny bitmask)
   8. --dry-run: hicbir sey yazmaz; --apply: gercekten yazar
@@ -85,6 +84,10 @@ class AzDO:
     def core_url(self, path):
         return f"{self.org}/_apis/{path}"
 
+    def project_url(self, project, path):
+        """Proje adini URL PATH'ine koyar (query param DEGIL)."""
+        return f"{self.org}/{project}/_apis/{path}"
+
 
 # ---------- kesif ----------
 
@@ -108,8 +111,9 @@ def list_groups(az, scope):
 
 
 def list_repos(az, project_name):
-    d = az.get(az.core_url("git/repositories"),
-               {"api-version": API, "project": project_name})
+    # DOGRU: proje adi URL path'inde
+    d = az.get(az.project_url(project_name, "git/repositories"),
+               {"api-version": API})
     return d.get("value", []) if d else []
 
 
@@ -120,12 +124,17 @@ def create_group(az, scope, name, description):
 
 
 def graph_descriptor_to_sid(az, graph_descriptor):
-    """vssgp... -> Microsoft.TeamFoundation.Identity;S-1-9-...  (Identities API)."""
+    """vssgp... -> Microsoft.TeamFoundation.Identity;S-1-9-...
+
+    DOGRU parametre: subjectDescriptors (descriptors DEGIL, o null dondurur).
+    null element'lere karsi guvenli.
+    """
     d = az.get(az.vssps_url("identities"),
-               {"api-version": API, "descriptors": graph_descriptor})
+               {"api-version": API, "subjectDescriptors": graph_descriptor})
     vals = d.get("value", []) if d else []
-    if vals:
-        return vals[0].get("descriptor")
+    for v in vals:
+        if v and v.get("descriptor"):
+            return v["descriptor"]
     return None
 
 
@@ -179,12 +188,10 @@ def main():
 
     # ---- GRUPLAR: eslestir / yarat, hedef descriptor topla ----
     print(f"\n{tag}--- GRUPLAR ---")
-    # kaynak grup adi -> hedef graph descriptor (vssgp...)
     name_to_target_desc = {}
     for sg in disc["groups"]:
         name = sg["displayName"]
         lname = name.lower()
-        # Kaynak projenin adini tasiyan Team grubunu ATLA
         if lname == f"{src_project_name} team":
             print(f"  ~ ATLA    '{name}' (kaynak-proje Team grubu, kopyalanmaz)")
             continue
@@ -204,7 +211,14 @@ def main():
                     print(f"  + YARATILDI '{name}'")
                     name_to_target_desc[lname] = created["descriptor"]
                 else:
-                    print(f"  ! YARATILAMADI '{name}'")
+                    # zaten var olabilir; hedeften tekrar cek
+                    tgroups2 = list_groups(az, tscope)
+                    m = {g["displayName"].lower(): g for g in tgroups2}
+                    if lname in m:
+                        print(f"  = (zaten vardi) '{name}'")
+                        name_to_target_desc[lname] = m[lname]["descriptor"]
+                    else:
+                        print(f"  ! YARATILAMADI '{name}'")
 
     # ---- REPO ESLESTIRME ----
     print(f"\n{tag}--- REPO ESLESTIRME ---")
@@ -213,12 +227,9 @@ def main():
     repo_id_map = {}
     for sr in disc["repos"]:
         tid = trepo_by_name.get(sr["name"].lower())
-        if tid and tid != sr["id"]:
+        if tid:
             repo_id_map[sr["id"]] = tid
             print(f"  = '{sr['name']}': {sr['id']} -> {tid}")
-        elif tid:
-            repo_id_map[sr["id"]] = tid
-            print(f"  = '{sr['name']}': {tid}")
         else:
             print(f"  ! '{sr['name']}' hedefte yok (once repo olusturmali)")
 
@@ -229,10 +240,8 @@ def main():
         return t
 
     # ---- SID MAP: kaynak legacy SID -> hedef legacy SID ----
-    # discovery.json'daki her kaynak grubun descriptor'i -> kaynak SID
-    # ayni adin hedef descriptor'i -> hedef SID
     print(f"\n{tag}--- SID ESLESTIRME ---")
-    sid_map = {}  # kaynak legacy SID -> hedef legacy SID
+    sid_map = {}
     for sg in disc["groups"]:
         lname = sg["displayName"].lower()
         if lname not in name_to_target_desc:
@@ -255,7 +264,7 @@ def main():
 
     # ---- ACE hazirla ----
     print(f"\n{tag}--- IZINLER (ACE) ---")
-    to_write = []  # (namespace_id, token, aces[])
+    to_write = []
     for ns_name in ["Project", "Git Repositories"]:
         ns = disc["acls"].get(ns_name)
         if not ns:
@@ -266,16 +275,15 @@ def main():
             aces = []
             for src_desc, ace in acl["acesDictionary"].items():
                 if "ServiceIdentity" in src_desc:
-                    continue  # build service'i simdilik atliyoruz
+                    continue
                 tgt_desc = sid_map.get(src_desc)
                 if not tgt_desc:
-                    continue  # map edilemeyen identity'yi atla
+                    continue
                 allow = ace.get("allow", 0)
                 deny = ace.get("deny", 0)
                 if allow == 0 and deny == 0:
                     continue
-                aces.append({"descriptor": tgt_desc, "allow": allow,
-                             "deny": deny})
+                aces.append({"descriptor": tgt_desc, "allow": allow, "deny": deny})
             if aces:
                 to_write.append((ns_name, ns_id, new_token, aces))
                 print(f"  {ns_name}: token={new_token[:50]}... ({len(aces)} ACE)")
