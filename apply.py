@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-apply.py — ADIM 3-4-5: HEDEF PROJEYE YAZMA (SID cozumleme + gercek ACE yazimi)
+apply.py — ADIM 3-4-5: HEDEF PROJEYE YAZMA (SID cozumleme + gercek ACE yazimi + CHANGELOG)
 
 discovery.json'daki gruplari + izinleri + repo security'yi HEDEF projeye uygular.
 UYELER (members) KOPYALANMAZ.
@@ -11,22 +11,22 @@ Akis:
   3. GRUP ESLESTIRME (isme gore):
      - Default gruplar hedefte zaten var -> map edilir
      - Custom gruplar yoksa -> member'siz OLUSTURULUR
-     - '<kaynakproje> Team' grubu ATLANIR (her projenin kendi Team'i olur)
-  4. SID cozumleme: her grubun GRAPH descriptor'i (vssgp...) ->
-     legacy identity descriptor (Microsoft.TeamFoundation.Identity;S-1-9-...)
-     Identities API: ?subjectDescriptors=<vssgp...>   (DOGRU parametre)
+     - '<kaynakproje> Team' grubu ATLANIR
+  4. SID cozumleme: graph descriptor (vssgp...) -> legacy SID
+     Identities API: ?subjectDescriptors=<vssgp...>
   5. SID MAP: kaynak legacy SID -> hedef legacy SID
   6. TOKEN yeniden yazma: kaynak projectId/repoId -> hedef projectId/repoId
   7. ACE yazma: setAccessControlEntries (allow/deny bitmask)
-  8. --dry-run: hicbir sey yazmaz; --apply: gercekten yazar
+  8. CHANGELOG: --apply sonunda CHANGELOG.md'ye ozet eklenir (append)
+  9. --dry-run: hicbir sey yazmaz (changelog da yazilmaz); --apply: gercekten yazar
 
 Kullanim:
   export AZDO_PAT=xxxx
   python3 apply.py --in discovery.json \
       --org https://dev.azure.com/SENIN_ORG \
       --target-project "HedefProje" --dry-run
-  # dogrulayinca:
   python3 apply.py ... --apply
+  python3 apply.py ... --apply --changelog CHANGELOG.md
 
 PAT yetkileri: Project&Team (R/W), Graph (R/Manage), Security (Manage), Code (R/W).
 """
@@ -36,6 +36,7 @@ import base64
 import json
 import os
 import sys
+from datetime import datetime
 
 try:
     import requests
@@ -85,7 +86,6 @@ class AzDO:
         return f"{self.org}/_apis/{path}"
 
     def project_url(self, project, path):
-        """Proje adini URL PATH'ine koyar (query param DEGIL)."""
         return f"{self.org}/{project}/_apis/{path}"
 
 
@@ -111,7 +111,6 @@ def list_groups(az, scope):
 
 
 def list_repos(az, project_name):
-    # DOGRU: proje adi URL path'inde
     d = az.get(az.project_url(project_name, "git/repositories"),
                {"api-version": API})
     return d.get("value", []) if d else []
@@ -124,11 +123,6 @@ def create_group(az, scope, name, description):
 
 
 def graph_descriptor_to_sid(az, graph_descriptor):
-    """vssgp... -> Microsoft.TeamFoundation.Identity;S-1-9-...
-
-    DOGRU parametre: subjectDescriptors (descriptors DEGIL, o null dondurur).
-    null element'lere karsi guvenli.
-    """
     d = az.get(az.vssps_url("identities"),
                {"api-version": API, "subjectDescriptors": graph_descriptor})
     vals = d.get("value", []) if d else []
@@ -139,10 +133,76 @@ def graph_descriptor_to_sid(az, graph_descriptor):
 
 
 def set_aces(az, namespace_id, token, aces, merge=True):
-    """setAccessControlEntries. aces: [{descriptor, allow, deny}]."""
     url = az.core_url(f"accesscontrolentries/{namespace_id}")
     body = {"token": token, "merge": merge, "accessControlEntries": aces}
     return az.post(url, params={"api-version": API}, body=body)
+
+
+# ---------- changelog ----------
+
+def write_changelog(path, log):
+    """log dict'inden markdown ozet uretip CHANGELOG.md'ye ekler (append, en uste)."""
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    lines = []
+    lines.append(f"## {ts}")
+    lines.append("")
+    lines.append(f"- **Kaynak proje:** `{log['src_name']}` (`{log['src_pid']}`)")
+    lines.append(f"- **Hedef proje:** `{log['tgt_name']}` (`{log['tgt_pid']}`)")
+    lines.append(f"- **Org:** {log['org']}")
+    lines.append("")
+
+    if log["created_groups"]:
+        lines.append("### Yaratilan gruplar (custom, member'siz)")
+        for g in log["created_groups"]:
+            lines.append(f"- `{g}`")
+        lines.append("")
+
+    if log["mapped_groups"]:
+        lines.append("### Map edilen mevcut gruplar")
+        for g in log["mapped_groups"]:
+            lines.append(f"- `{g}`")
+        lines.append("")
+
+    if log["skipped_groups"]:
+        lines.append("### Atlanan gruplar")
+        for g in log["skipped_groups"]:
+            lines.append(f"- {g}")
+        lines.append("")
+
+    if log["repo_map"]:
+        lines.append("### Repo eslestirmeleri")
+        lines.append("| Repo | Kaynak ID | Hedef ID |")
+        lines.append("|------|-----------|----------|")
+        for name, sid, tid in log["repo_map"]:
+            lines.append(f"| `{name}` | `{sid}` | `{tid}` |")
+        lines.append("")
+
+    if log["written"]:
+        lines.append("### Yazilan izinler (ACE)")
+        lines.append("| Namespace | Token | ACE | Sonuc |")
+        lines.append("|-----------|-------|-----|-------|")
+        for ns, token, n, ok in log["written"]:
+            res = "OK" if ok else "HATA"
+            lines.append(f"| {ns} | `{token[:60]}...` | {n} | {res} |")
+        lines.append("")
+
+    lines.append("---")
+    lines.append("")
+    entry = "\n".join(lines)
+
+    header = "# Aktarim Changelog\n\n"
+    old = ""
+    if os.path.exists(path):
+        with open(path) as f:
+            content = f.read()
+        # baslik varsa cikar, geri kalani koru
+        if content.startswith(header):
+            old = content[len(header):]
+        else:
+            old = content
+    with open(path, "w") as f:
+        f.write(header + entry + old)
+    print(f"\nCHANGELOG guncellendi: {path}")
 
 
 # ---------- ana akis ----------
@@ -153,6 +213,8 @@ def main():
     ap.add_argument("--org", required=True)
     ap.add_argument("--target-project", required=True)
     ap.add_argument("--pat", default=None)
+    ap.add_argument("--changelog", default="CHANGELOG.md",
+                    help="Changelog dosyasi (varsayilan CHANGELOG.md)")
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--apply", action="store_true")
@@ -170,6 +232,14 @@ def main():
     DRY = args.dry_run
     tag = "[DRY-RUN] " if DRY else "[APPLY] "
 
+    # changelog toplayici
+    log = {
+        "org": args.org, "src_name": disc["project"]["name"],
+        "src_pid": disc["project"]["id"], "tgt_name": args.target_project,
+        "tgt_pid": None, "created_groups": [], "mapped_groups": [],
+        "skipped_groups": [], "repo_map": [], "written": [],
+    }
+
     print(f"{tag}Hedef proje bulunuyor: {args.target_project}")
     tproj = get_project(az, args.target_project)
     if not tproj:
@@ -177,16 +247,16 @@ def main():
         sys.exit(1)
     tpid = tproj["id"]
     src_pid = disc["project"]["id"]
+    log["tgt_pid"] = tpid
     print(f"      kaynak projectId: {src_pid}")
     print(f"      hedef  projectId: {tpid}")
 
     tscope = get_scope_descriptor(az, tpid)
     tgroups = list_groups(az, tscope)
     tgroups_by_name = {g["displayName"].lower(): g for g in tgroups}
-
     src_project_name = disc["project"]["name"].lower()
 
-    # ---- GRUPLAR: eslestir / yarat, hedef descriptor topla ----
+    # ---- GRUPLAR ----
     print(f"\n{tag}--- GRUPLAR ---")
     name_to_target_desc = {}
     for sg in disc["groups"]:
@@ -194,33 +264,38 @@ def main():
         lname = name.lower()
         if lname == f"{src_project_name} team":
             print(f"  ~ ATLA    '{name}' (kaynak-proje Team grubu, kopyalanmaz)")
+            log["skipped_groups"].append(f"`{name}` (kaynak-proje Team grubu)")
             continue
 
         tg = tgroups_by_name.get(lname)
         if tg:
             print(f"  = MEVCUT  '{name}'")
             name_to_target_desc[lname] = tg["descriptor"]
+            log["mapped_groups"].append(name)
         elif name in DEFAULT_GROUP_NAMES:
             print(f"  ? DEFAULT '{name}' hedefte YOK (henuz olusmamis; atlaniyor)")
+            log["skipped_groups"].append(f"`{name}` (default, hedefte henuz yok)")
         else:
             if DRY:
                 print(f"  + YARAT   '{name}' (custom) [dry-run]")
+                log["created_groups"].append(name)
             else:
                 created = create_group(az, tscope, name, sg.get("description"))
                 if created:
                     print(f"  + YARATILDI '{name}'")
                     name_to_target_desc[lname] = created["descriptor"]
+                    log["created_groups"].append(name)
                 else:
-                    # zaten var olabilir; hedeften tekrar cek
                     tgroups2 = list_groups(az, tscope)
                     m = {g["displayName"].lower(): g for g in tgroups2}
                     if lname in m:
                         print(f"  = (zaten vardi) '{name}'")
                         name_to_target_desc[lname] = m[lname]["descriptor"]
+                        log["mapped_groups"].append(f"{name} (zaten vardi)")
                     else:
                         print(f"  ! YARATILAMADI '{name}'")
 
-    # ---- REPO ESLESTIRME ----
+    # ---- REPO ----
     print(f"\n{tag}--- REPO ESLESTIRME ---")
     trepos = list_repos(az, args.target_project)
     trepo_by_name = {r["name"].lower(): r["id"] for r in trepos}
@@ -230,6 +305,7 @@ def main():
         if tid:
             repo_id_map[sr["id"]] = tid
             print(f"  = '{sr['name']}': {sr['id']} -> {tid}")
+            log["repo_map"].append((sr["name"], sr["id"], tid))
         else:
             print(f"  ! '{sr['name']}' hedefte yok (once repo olusturmali)")
 
@@ -239,7 +315,7 @@ def main():
             t = t.replace(s_rid, t_rid)
         return t
 
-    # ---- SID MAP: kaynak legacy SID -> hedef legacy SID ----
+    # ---- SID MAP ----
     print(f"\n{tag}--- SID ESLESTIRME ---")
     sid_map = {}
     for sg in disc["groups"]:
@@ -289,21 +365,26 @@ def main():
                 print(f"  {ns_name}: token={new_token[:50]}... ({len(aces)} ACE)")
 
     if DRY:
-        print("\n[DRY-RUN] Hicbir sey yazilmadi.")
+        print("\n[DRY-RUN] Hicbir sey yazilmadi (changelog da yazilmadi).")
         print(f"Yazilacak {sum(len(t[3]) for t in to_write)} ACE, "
               f"{len(to_write)} token uzerinde.")
         print("Dogruysa --apply ile calistir.")
         return
 
-    # ---- ACE YAZ (apply) ----
+    # ---- ACE YAZ ----
     print(f"\n{tag}--- YAZILIYOR ---")
     for ns_name, ns_id, token, aces in to_write:
         res = set_aces(az, ns_id, token, aces, merge=True)
-        if res is not None:
+        ok = res is not None
+        if ok:
             print(f"  OK  {ns_name}: {token[:50]}... ({len(aces)} ACE)")
         else:
             print(f"  !!  {ns_name}: {token[:50]}... YAZILAMADI")
+        log["written"].append((ns_name, token, len(aces), ok))
     print("\nTAMAM. Hedef projede izinleri kontrol et.")
+
+    # ---- CHANGELOG ----
+    write_changelog(args.changelog, log)
 
 
 if __name__ == "__main__":
