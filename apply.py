@@ -1,43 +1,41 @@
 #!/usr/bin/env python3
 """
-apply.py — ADIM 3-4-5: HEDEF PROJEYE YAZMA
+apply.py — ADIM 3-4-5: HEDEF PROJEYE YAZMA (SID cozumleme + gercek ACE yazimi)
 
 discovery.json'daki gruplari + izinleri + repo security'yi HEDEF projeye uygular.
 UYELER (members) KOPYALANMAZ.
 
 Akis:
   1. discovery.json okunur (kaynak veri)
-  2. Hedef proje bulunur, kendi gruplari + repolari + build service'i okunur
-  3. GRUP EŞLEŞTIRME (isme gore): kaynak grup <-> hedef grup
-     - Default gruplar hedefte zaten var -> sadece SID map edilir
-     - Custom gruplar hedefte yoksa -> member'siz OLUŞTURULUR
-  4. SID MAP tablosu kurulur (kaynak identity descriptor -> hedef identity descriptor)
-     - Grup SID'leri: originId uzerinden eslesir
-     - Build ServiceIdentity: hedef projenin build service'i ile map edilir
-  5. TOKEN yeniden yazilir: kaynak projectId/repoId -> hedef projectId/repoId
-  6. ACE'ler (allow/deny bitmask) hedefe YAZILIR
-  7. --dry-run: hicbir sey yazmaz, sadece plani gosterir
+  2. Hedef proje bulunur; gruplari + repolari okunur
+  3. GRUP ESLESTIRME (isme gore):
+     - Default gruplar hedefte zaten var -> map edilir
+     - Custom gruplar yoksa -> member'siz OLUSTURULUR
+     - '<kaynakproje> Team' grubu ATLANIR (her projenin kendi Team'i olur)
+  4. SID cozumleme: her grubun GRAPH descriptor'i (vssgp...) ->
+     legacy identity descriptor (Microsoft.TeamFoundation.Identity;S-1-9-...)
+     Identities API: ?descriptors=<vssgp...>
+  5. SID MAP: kaynak legacy SID -> hedef legacy SID
+     (kaynak grup adi -> hedef grup adi -> hedef descriptor -> hedef SID)
+  6. TOKEN yeniden yazma: kaynak projectId/repoId -> hedef projectId/repoId
+  7. ACE yazma: setAccessControlEntries (allow/deny bitmask)
+  8. --dry-run: hicbir sey yazmaz; --apply: gercekten yazar
 
 Kullanim:
   export AZDO_PAT=xxxx
-  # Once mutlaka dry-run:
   python3 apply.py --in discovery.json \
       --org https://dev.azure.com/SENIN_ORG \
       --target-project "HedefProje" --dry-run
-  # Sonra gercek:
-  python3 apply.py --in discovery.json \
-      --org https://dev.azure.com/SENIN_ORG \
-      --target-project "HedefProje" --apply
+  # dogrulayinca:
+  python3 apply.py ... --apply
 
-PAT yetkileri (yazma icin): Project&Team (R/W), Graph (R/Manage),
-Security (Manage), Code (R/W).
+PAT yetkileri: Project&Team (R/W), Graph (R/Manage), Security (Manage), Code (R/W).
 """
 
 import argparse
 import base64
 import json
 import os
-import re
 import sys
 
 try:
@@ -48,8 +46,6 @@ except ImportError:
 
 API = "7.1-preview.1"
 
-# Azure DevOps her projede otomatik yaratilan default gruplar.
-# Bunlar hedefte ZATEN vardir -> yeniden yaratilmaz, sadece izinleri map edilir.
 DEFAULT_GROUP_NAMES = {
     "Project Administrators", "Contributors", "Readers", "Build Administrators",
     "Release Administrators", "Endpoint Administrators", "Endpoint Creators",
@@ -65,8 +61,7 @@ class AzDO:
         self.h = {"Authorization": f"Basic {token}", "Content-Type": "application/json"}
 
     def _req(self, method, url, params=None, body=None):
-        r = requests.request(method, url, headers=self.h, params=params,
-                             json=body)
+        r = requests.request(method, url, headers=self.h, params=params, json=body)
         if r.status_code >= 400:
             print(f"  ! {r.status_code} {method} {url}")
             print(f"    {r.text[:400]}")
@@ -84,11 +79,14 @@ class AzDO:
     def graph_url(self, path):
         return f"https://vssps.dev.azure.com/{self.org_name}/_apis/graph/{path}"
 
+    def vssps_url(self, path):
+        return f"https://vssps.dev.azure.com/{self.org_name}/_apis/{path}"
+
     def core_url(self, path):
         return f"{self.org}/_apis/{path}"
 
 
-# ---------- Hedef proje kesfi ----------
+# ---------- kesif ----------
 
 def get_project(az, name):
     data = az.get(az.core_url("projects"), {"api-version": API})
@@ -116,35 +114,29 @@ def list_repos(az, project_name):
 
 
 def create_group(az, scope, name, description):
-    """Hedef projede member'siz grup yaratir."""
-    url = az.graph_url("groups")
     body = {"displayName": name, "description": description or ""}
-    return az.post(url, params={"api-version": API, "scopeDescriptor": scope},
-                   body=body)
+    return az.post(az.graph_url("groups"),
+                   params={"api-version": API, "scopeDescriptor": scope}, body=body)
 
 
-def descriptor_to_sid(az, descriptor):
-    """Graph descriptor (vssgp....) -> Identity SID (Microsoft.TeamFoundation.Identity;S-1-9-...)
-    Legacy security API descriptor formatini uretir."""
-    d = az.get(az.graph_url(f"descriptors/{descriptor}"), {"api-version": API})
-    # Not: bazi durumlarda dogrudan identity API kullanmak gerekir
-    return d
-
-
-# ---------- SID / identity cozumleme ----------
-
-def resolve_identity_by_origin(az, origin_id):
-    """originId (subjectDescriptor origin) -> legacy identity descriptor (S-1-9-...)."""
-    url = f"https://vssps.dev.azure.com/{az.org_name}/_apis/identities"
-    d = az.get(url, {"api-version": API, "searchFilter": "General",
-                     "filterValue": origin_id})
+def graph_descriptor_to_sid(az, graph_descriptor):
+    """vssgp... -> Microsoft.TeamFoundation.Identity;S-1-9-...  (Identities API)."""
+    d = az.get(az.vssps_url("identities"),
+               {"api-version": API, "descriptors": graph_descriptor})
     vals = d.get("value", []) if d else []
     if vals:
-        return vals[0].get("descriptor")  # Microsoft.TeamFoundation.Identity;S-1-9-...
+        return vals[0].get("descriptor")
     return None
 
 
-# ---------- Ana akis ----------
+def set_aces(az, namespace_id, token, aces, merge=True):
+    """setAccessControlEntries. aces: [{descriptor, allow, deny}]."""
+    url = az.core_url(f"accesscontrolentries/{namespace_id}")
+    body = {"token": token, "merge": merge, "accessControlEntries": aces}
+    return az.post(url, params={"api-version": API}, body=body)
+
+
+# ---------- ana akis ----------
 
 def main():
     ap = argparse.ArgumentParser()
@@ -153,10 +145,8 @@ def main():
     ap.add_argument("--target-project", required=True)
     ap.add_argument("--pat", default=None)
     mode = ap.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--dry-run", action="store_true",
-                      help="Sadece plani goster, YAZMA")
-    mode.add_argument("--apply", action="store_true",
-                      help="Gercekten YAZ")
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--apply", action="store_true")
     args = ap.parse_args()
 
     pat = args.pat or os.environ.get("AZDO_PAT")
@@ -185,94 +175,127 @@ def main():
     tgroups = list_groups(az, tscope)
     tgroups_by_name = {g["displayName"].lower(): g for g in tgroups}
 
-    # ---- ADIM 3: GRUP EŞLEŞTIRME / OLUŞTURMA ----
+    src_project_name = disc["project"]["name"].lower()
+
+    # ---- GRUPLAR: eslestir / yarat, hedef descriptor topla ----
     print(f"\n{tag}--- GRUPLAR ---")
-    # kaynak originId -> hedef originId  (SID map icin)
-    origin_map = {}
+    # kaynak grup adi -> hedef graph descriptor (vssgp...)
+    name_to_target_desc = {}
     for sg in disc["groups"]:
         name = sg["displayName"]
-        # Sistem grubu ama proje-adi iceren Team gruplarini atla ( or. 'X Team')
-        is_team = name.lower().endswith(" team")
-        tg = tgroups_by_name.get(name.lower())
+        lname = name.lower()
+        # Kaynak projenin adini tasiyan Team grubunu ATLA
+        if lname == f"{src_project_name} team":
+            print(f"  ~ ATLA    '{name}' (kaynak-proje Team grubu, kopyalanmaz)")
+            continue
 
+        tg = tgroups_by_name.get(lname)
         if tg:
-            print(f"  = MEVCUT  '{name}' (hedefte var) -> map edilecek")
-            origin_map[sg["originId"]] = tg["originId"]
-        elif name in DEFAULT_GROUP_NAMES or is_team:
-            print(f"  ? DEFAULT '{name}' hedefte YOK (beklenmedik, atlaniyor)")
+            print(f"  = MEVCUT  '{name}'")
+            name_to_target_desc[lname] = tg["descriptor"]
+        elif name in DEFAULT_GROUP_NAMES:
+            print(f"  ? DEFAULT '{name}' hedefte YOK (henuz olusmamis; atlaniyor)")
         else:
-            # CUSTOM grup -> yarat
             if DRY:
-                print(f"  + YARAT   '{name}' (custom, member'siz) [dry-run]")
+                print(f"  + YARAT   '{name}' (custom) [dry-run]")
             else:
                 created = create_group(az, tscope, name, sg.get("description"))
                 if created:
                     print(f"  + YARATILDI '{name}'")
-                    origin_map[sg["originId"]] = created["originId"]
+                    name_to_target_desc[lname] = created["descriptor"]
                 else:
                     print(f"  ! YARATILAMADI '{name}'")
 
-    # ---- REPO EŞLEŞTIRME (isim -> yeni id) ----
-    print(f"\n{tag}--- REPO EŞLEŞTIRME ---")
+    # ---- REPO ESLESTIRME ----
+    print(f"\n{tag}--- REPO ESLESTIRME ---")
     trepos = list_repos(az, args.target_project)
     trepo_by_name = {r["name"].lower(): r["id"] for r in trepos}
-    repo_id_map = {}  # kaynak repoId -> hedef repoId
+    repo_id_map = {}
     for sr in disc["repos"]:
         tid = trepo_by_name.get(sr["name"].lower())
-        if tid:
+        if tid and tid != sr["id"]:
             repo_id_map[sr["id"]] = tid
             print(f"  = '{sr['name']}': {sr['id']} -> {tid}")
+        elif tid:
+            repo_id_map[sr["id"]] = tid
+            print(f"  = '{sr['name']}': {tid}")
         else:
-            print(f"  ! '{sr['name']}' hedefte yok (repo once olusturulmali)")
+            print(f"  ! '{sr['name']}' hedefte yok (once repo olusturmali)")
 
-    # ---- TOKEN yeniden yazma yardimcisi ----
     def remap_token(token):
         t = token.replace(src_pid, tpid)
         for s_rid, t_rid in repo_id_map.items():
             t = t.replace(s_rid, t_rid)
         return t
 
-    # ---- SID map: kaynak identity descriptor -> hedef identity descriptor ----
-    # Grup SID'leri originId uzerinden; bunu ACE yazarken kullanacagiz.
-    print(f"\n{tag}--- PLAN OZETI ---")
-    print(f"  Eslenen grup sayisi : {len(origin_map)}")
-    print(f"  Eslenen repo sayisi : {len(repo_id_map)}")
+    # ---- SID MAP: kaynak legacy SID -> hedef legacy SID ----
+    # discovery.json'daki her kaynak grubun descriptor'i -> kaynak SID
+    # ayni adin hedef descriptor'i -> hedef SID
+    print(f"\n{tag}--- SID ESLESTIRME ---")
+    sid_map = {}  # kaynak legacy SID -> hedef legacy SID
+    for sg in disc["groups"]:
+        lname = sg["displayName"].lower()
+        if lname not in name_to_target_desc:
+            continue
+        src_sid = graph_descriptor_to_sid(az, sg["descriptor"])
+        tgt_sid = graph_descriptor_to_sid(az, name_to_target_desc[lname])
+        if src_sid and tgt_sid:
+            sid_map[src_sid] = tgt_sid
+            print(f"  = '{sg['displayName']}'")
+            print(f"      {src_sid}")
+            print(f"   -> {tgt_sid}")
+        else:
+            print(f"  ! '{sg['displayName']}' SID cozulemedi "
+                  f"(src={bool(src_sid)}, tgt={bool(tgt_sid)})")
 
-    if DRY:
-        print("\n[DRY-RUN] Hicbir sey yazilmadi.")
-        print("ACE (izin bitmask) yazma detaylari icin --apply ile calistir.")
-        print("Once bu ozeti kontrol et: gruplar ve repolar dogru eslesti mi?")
-        return
+    print(f"\n{tag}--- OZET ---")
+    print(f"  Eslenen grup : {len(name_to_target_desc)}")
+    print(f"  Eslenen repo : {len(repo_id_map)}")
+    print(f"  SID map      : {len(sid_map)}")
 
-    # ---- ADIM 4-5: ACE YAZMA (apply modunda) ----
-    print(f"\n{tag}--- IZINLER (ACE) YAZILIYOR ---")
+    # ---- ACE hazirla ----
+    print(f"\n{tag}--- IZINLER (ACE) ---")
+    to_write = []  # (namespace_id, token, aces[])
     for ns_name in ["Project", "Git Repositories"]:
         ns = disc["acls"].get(ns_name)
         if not ns:
             continue
         ns_id = ns["namespaceId"]
-        print(f"  Namespace: {ns_name}")
         for acl in ns["acls"]:
             new_token = remap_token(acl["token"])
+            aces = []
             for src_desc, ace in acl["acesDictionary"].items():
-                # Sadece grup izinlerini tasi; build service'i simdilik atla
-                # (istersen sonra ekleriz)
                 if "ServiceIdentity" in src_desc:
-                    continue
-                # Kaynak SID'i, kaynak gruplarin originId'sine baglayip
-                # hedef gruba cevirmemiz gerekir. Bu eslemeyi
-                # resolve ile yapiyoruz (asagida basit yaklasim).
+                    continue  # build service'i simdilik atliyoruz
+                tgt_desc = sid_map.get(src_desc)
+                if not tgt_desc:
+                    continue  # map edilemeyen identity'yi atla
                 allow = ace.get("allow", 0)
                 deny = ace.get("deny", 0)
                 if allow == 0 and deny == 0:
                     continue
-                # Hedef identity descriptor'i cozmek icin: kaynak SID ->
-                # kaynak grup originId -> hedef originId -> hedef SID
-                # (Bu adim bir sonraki iterasyonda tam otomatiklestirilecek.)
-                print(f"    token={new_token[:60]}... allow={allow} deny={deny}")
-                # TODO(next): setAccessControlEntries POST cagrisi
-    print("\nNOT: ACE yazimi bir sonraki adimda tam baglanacak "
-          "(SID cozumleme dogrulandiktan sonra).")
+                aces.append({"descriptor": tgt_desc, "allow": allow,
+                             "deny": deny})
+            if aces:
+                to_write.append((ns_name, ns_id, new_token, aces))
+                print(f"  {ns_name}: token={new_token[:50]}... ({len(aces)} ACE)")
+
+    if DRY:
+        print("\n[DRY-RUN] Hicbir sey yazilmadi.")
+        print(f"Yazilacak {sum(len(t[3]) for t in to_write)} ACE, "
+              f"{len(to_write)} token uzerinde.")
+        print("Dogruysa --apply ile calistir.")
+        return
+
+    # ---- ACE YAZ (apply) ----
+    print(f"\n{tag}--- YAZILIYOR ---")
+    for ns_name, ns_id, token, aces in to_write:
+        res = set_aces(az, ns_id, token, aces, merge=True)
+        if res is not None:
+            print(f"  OK  {ns_name}: {token[:50]}... ({len(aces)} ACE)")
+        else:
+            print(f"  !!  {ns_name}: {token[:50]}... YAZILAMADI")
+    print("\nTAMAM. Hedef projede izinleri kontrol et.")
 
 
 if __name__ == "__main__":
